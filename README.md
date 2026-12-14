@@ -108,7 +108,10 @@ See the `Makefile` for exact versions and checksums:
         make re TARGET_OS=linux TARGET_ARCH=x64 CROSS_ROOT=local-env
 
     It will make sure to use `libtorrent-go/local-env/lib/pkgconfig/` to compile module and have all the dependencies.
-    But before that you also need to install `swig`.
+    SWIG comes with `local-env` too, put it in the environment first:
+
+        source local-env/.env
+        export PATH=$PATH:$PWD/local-env/bin SWIG_LIB=$PWD/local-env/share/swig/$SWIG_TAG/
 
 + Build libtorrent-go:
 
