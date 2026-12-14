@@ -22,6 +22,9 @@
 
 %ignore libtorrent::torrent_handle::torrent_file;
 %ignore libtorrent::torrent_handle::use_interface;
+// The pair overload is an opaque type in Go that any SWIG object passes as: a StdVectorInt went to it and crashed.
+// Without it PrioritizePieces is not overloaded, so Go checks the vector type.
+%ignore libtorrent::torrent_handle::prioritize_pieces(std::vector<std::pair<piece_index_t, download_priority_t>> const&) const;
 
 %extend libtorrent::partial_piece_info {
     block_info_list* blocks() {
