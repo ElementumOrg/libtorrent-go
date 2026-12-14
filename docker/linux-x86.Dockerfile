@@ -49,5 +49,6 @@ ENV PATH="${PATH}:/usr/local/go/bin"
 COPY scripts/build-libtorrent.sh /build/
 ENV LT_CC="${CROSS_TRIPLE}-gcc"
 ENV LT_CXX="${CROSS_TRIPLE}-g++"
-ENV LT_CXXFLAGS="-std=c++11 -Wno-psabi"
+ENV LT_FLAGS="-fPIC"
+ENV LT_CXXFLAGS="-std=c++14 -Wno-psabi"
 RUN ./build-libtorrent.sh

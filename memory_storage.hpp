@@ -23,6 +23,9 @@
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_handle.hpp>
 #include <libtorrent/torrent.hpp>
+#include <libtorrent/piece_picker.hpp>
+#include <libtorrent/units.hpp>
+#include <libtorrent/aux_/path.hpp>
 
 typedef boost::dynamic_bitset<> Bitset;
 
@@ -131,16 +134,14 @@ namespace libtorrent {
                 int buffer_reserved;
                 std::vector<memory_buffer> buffers;
 
-                file_storage const* m_files;
-                torrent_info const* m_info;
-                libtorrent::torrent_handle* m_handle;
-                libtorrent::torrent* t;
+                libtorrent::torrent_handle m_handle;
+                libtorrent::torrent* t = nullptr;
 
                 bool is_logging;
                 bool is_initialized;
                 bool is_reading;
 
-                memory_storage(storage_params const& params) {
+                memory_storage(storage_params const& params) : storage_interface(params.files) {
                         piece_count = 0;
                         piece_length = 0;
 
@@ -153,18 +154,15 @@ namespace libtorrent {
                         is_initialized = false;
                         is_reading = false;
 
-                        m_files = params.files;
-                        m_info = params.info;
-
                         capacity = memory_size;
-                        piece_count = m_info->num_pieces();
-                        piece_length = m_info->piece_length();
+                        piece_count = params.files.num_pieces();
+                        piece_length = params.files.piece_length();
 
                         std::cerr << "INFO Init with mem size " << memory_size << ", Pieces: " << piece_count <<
                                 ", Piece length: " << piece_length << std::endl;
 
                         for (int i = 0; i < piece_count; i++) {
-                                pieces.push_back(memory_piece(i, m_info->piece_size(i)));
+                                pieces.push_back(memory_piece(i, params.files.piece_size(piece_index_t(i))));
                         }
 
                         // Using max possible buffers + 2
@@ -187,7 +185,7 @@ namespace libtorrent {
 
                 ~memory_storage() {};
 
-                void initialize(storage_error& ec) {}
+                void initialize(storage_error& ec) override {}
 
                 boost::int64_t get_memory_size() {
                         return capacity;
@@ -268,9 +266,10 @@ namespace libtorrent {
                         return size;
                 };
 
-                int readv(libtorrent::file::iovec_t const* bufs, int num_bufs
-                        , int piece, int offset, int flags, libtorrent::storage_error& ec)
+                int readv(span<iovec_t const> bufs, piece_index_t const pi, int offset
+                        , open_mode_t flags, storage_error& ec) override
                 {
+                        int const piece = static_cast<int>(pi);
                         if (!is_initialized) return 0;
 
                         if (is_logging) {
@@ -286,10 +285,10 @@ namespace libtorrent {
 
                         int file_offset = offset;
                         int n = 0; 
-                        for (int i = 0; i < num_bufs; ++i)
+                        for (auto const& b : bufs)
                         {
-                                int const to_copy = std::min(buffers[pieces[piece].bi].buffer.size() - file_offset, bufs[i].iov_len);
-				memcpy(bufs[i].iov_base, &buffers[pieces[piece].bi].buffer[file_offset], to_copy);
+                                int const to_copy = std::min(buffers[pieces[piece].bi].buffer.size() - file_offset, std::size_t(b.size()));
+				memcpy(b.data(), &buffers[pieces[piece].bi].buffer[file_offset], to_copy);
                                 file_offset += to_copy;
 				n += to_copy;
 
@@ -299,9 +298,9 @@ namespace libtorrent {
                         };
 
                         if (is_logging) {
-                                int size = bufs_size(bufs, num_bufs);
+                                int size = bufs_size(bufs);
                                 std::cerr << "INFO readv out p: " << piece << ", pl: " << pieces[piece].length 
-                                        << ", bufs: " << num_bufs << "/" << bufs[0].iov_len
+                                        << ", bufs: " << bufs.size() << "/" << bufs[0].size()
                                         << ", off: " << offset 
                                         << ", bs: " << buffers[pieces[piece].bi].buffer.size() << ", res: " << size << "=" << n << std::endl;
                         };
@@ -315,11 +314,12 @@ namespace libtorrent {
                         return n;
                 };
 
-                int writev(libtorrent::file::iovec_t const* bufs, int num_bufs
-                        , int piece, int offset, int flags, libtorrent::storage_error& ec)
+                int writev(span<iovec_t const> bufs, piece_index_t const pi, int offset
+                        , open_mode_t flags, storage_error& ec) override
                 {
+                        int const piece = static_cast<int>(pi);
                         if (is_logging) {
-                                std::cerr << "INFO writev in  p: " << piece << ", off: " << offset << ", bufs: " << bufs_size(bufs, num_bufs) << std::endl;
+                                std::cerr << "INFO writev in  p: " << piece << ", off: " << offset << ", bufs: " << bufs_size(bufs) << std::endl;
                         };
 
                         if (!is_initialized) return 0;
@@ -331,14 +331,14 @@ namespace libtorrent {
                                 return 0;
                         };
 
-                        int size = bufs_size(bufs, num_bufs); 
+                        int size = bufs_size(bufs);
 
                         int file_offset = offset;
                         int n = 0;
-                        for (int i = 0; i < num_bufs; ++i)
+                        for (auto const& b : bufs)
                         {
-                                int const to_copy = std::min(std::size_t(pieces[piece].length) - file_offset, bufs[i].iov_len);
-                                std::memcpy(&buffers[pieces[piece].bi].buffer[file_offset], bufs[i].iov_base, to_copy);
+                                int const to_copy = std::min(std::size_t(pieces[piece].length) - file_offset, std::size_t(b.size()));
+                                std::memcpy(&buffers[pieces[piece].bi].buffer[file_offset], b.data(), to_copy);
 
                                 file_offset += to_copy;
                                 n += to_copy;
@@ -346,7 +346,7 @@ namespace libtorrent {
 
                         if (is_logging) {
                                 std::cerr << "INFO writev out p: " << piece << ", pl: " << pieces[piece].length 
-                                        << ", bufs: " << num_bufs << " / " << bufs[0].iov_len
+                                        << ", bufs: " << bufs.size() << " / " << bufs[0].size()
                                         << ", req: " << size << ", off: " << offset 
                                         << ", bs: " << buffers[pieces[piece].bi].buffer.size() << ", res: " << size << "=" << n << std::endl;
                         }; 
@@ -361,72 +361,38 @@ namespace libtorrent {
                         return n;
                 };
 
-                void rename_file(int index, std::string const& new_filename
-                        , libtorrent::storage_error& ec) {}
+                void rename_file(file_index_t index, std::string const& new_filename
+                        , storage_error& ec) override {}
 
-                bool move_storage(std::string const& save_path) { 
-                        return false; 
+                status_t move_storage(std::string const& save_path
+                        , move_flags_t flags, storage_error& ec) override
+                {
+                        return status_t::no_error;
                 }
 
-                bool verify_resume_data(libtorrent::bdecode_node const& rd
-                        , std::vector<std::string> const* links
-                        , libtorrent::storage_error& error) { 
-                        return false; 
+                bool verify_resume_data(add_torrent_params const& rd
+                        , aux::vector<std::string, file_index_t> const& links
+                        , storage_error& ec) override
+                {
+                        return false;
                 }
 
-                bool write_resume_data(libtorrent::entry& rd) const { 
-                        return false; 
+                void release_files(storage_error& ec) override {}
+
+                void delete_files(remove_flags_t options, storage_error& ec) override {}
+
+                bool has_any_file(storage_error& ec) override
+                {
+                        return false;
                 }
 
-                void write_resume_data(libtorrent::entry& rd, libtorrent::storage_error& ec) {
-                }
-
-                void release_files(libtorrent::storage_error& ec) {
-                }
-
-                bool delete_files() { 
-                        return false; 
-                }
-
-                bool has_any_file(libtorrent::storage_error& ec) { 
-                        if (is_logging) {
-                                printf("Has 2 \n");
-                        };
-                        return false; 
-                }
+                void set_file_priority(aux::vector<download_priority_t, file_index_t>& prio
+                        , storage_error& ec) override {}
 
                 void set_torrent_handle(libtorrent::torrent_handle* h) {
-                        m_handle = h;
-                        t = m_handle->native_handle().get();
+                        m_handle = *h;
+                        t = h->native_handle().get();
                 }
-
-                void set_file_priority(std::vector<boost::uint8_t>& prio, libtorrent::storage_error& ec) 
-                {
-                        if (is_logging) {
-                                printf("Set prio \n");
-                        };
-                }
-
-                int move_storage(std::string const& save_path, int flags, libtorrent::storage_error& ec) 
-                { 
-                        if (is_logging) {
-                                printf("Move storage 2 \n");
-                        };
-                        return 0; 
-                }
-
-                void write_resume_data(libtorrent::entry& rd, libtorrent::storage_error& ec) const 
-                {
-                        if (is_logging) {
-                                printf("Write resume 2 \n");
-                        };
-                }
-
-                void delete_files(int options, libtorrent::storage_error& ec) {
-                        if (is_logging) {
-                                printf("Delete file 2 \n");
-                        };
-                };
 
                 bool get_read_buffer(memory_piece* p) {
                         return get_buffer(p, false);
@@ -570,7 +536,7 @@ namespace libtorrent {
                 }
                 
                 void restore_piece(int pi) {
-                        if (!m_handle || !t) return;
+                        if (!t) return;
 
                         // libtorrent::torrent* t = m_handle->native_handle().get();
                         // if (!t) return;
@@ -579,9 +545,9 @@ namespace libtorrent {
                                 std::cerr << "INFO Restoring piece: " << pi << std::endl;
                         };
                         // t->picker().reset_piece(pi);
-                        t->reset_piece_deadline(pi);
-                        t->picker().set_piece_priority(pi, 0);
-                        t->picker().we_dont_have(pi);
+                        t->reset_piece_deadline(piece_index_t(pi));
+                        t->picker().set_piece_priority(piece_index_t(pi), dont_download);
+                        t->picker().we_dont_have(piece_index_t(pi));
                 }
 
                 void enable_logging() {
@@ -623,17 +589,17 @@ namespace libtorrent {
                 bool is_readered(int index) {
                         if (!is_initialized) return false;
                         
-                        if (!m_handle) {
+                        if (!m_handle.is_valid()) {
                                 std::cerr << "INFO no handle" << std::endl;
                                 return true;
                         }
 
-                        return m_handle->piece_priority(index) != 0;
+                        return m_handle.piece_priority(piece_index_t(index)) != dont_download;
                         // return reader_pieces.test(index);
                 };
         };
 
-        storage_interface* memory_storage_constructor(storage_params const& params)
+        storage_interface* memory_storage_constructor(storage_params const& params, file_pool&)
         {
                 return new memory_storage(params);
         };

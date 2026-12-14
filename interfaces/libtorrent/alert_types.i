@@ -1,14 +1,14 @@
 %{
 #include <libtorrent/alert_types.hpp>
+#include <libtorrent/read_resume_data.hpp>
+#include <libtorrent/write_resume_data.hpp>
 %}
 
 %ignore libtorrent::save_resume_data_alert::resume_data;
 
 %extend libtorrent::save_resume_data_alert {
     entry ResumeData() const {
-        boost::shared_ptr<libtorrent::entry> ptr;
-        ptr = boost::make_shared<libtorrent::entry>(*self->resume_data);
-        return *ptr;
+        return libtorrent::write_resume_data(self->params);
     }
 }
 

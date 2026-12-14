@@ -52,7 +52,7 @@ Each platform image is built on top of the matching [cross-compiler](https://git
 
 - android-arm, android-arm64, android-x64, android-x86 (Android NDK r20b, clang, API 21 / Android 5.0+)
 - darwin-x64, darwin-arm64 (osxcross, macOS SDK 13.3, clang-16, minimum macOS 13.0)
-- linux-armv6 (Raspberry Pi Linaro gcc toolchain, glibc 2.10+)
+- linux-armv6 (Bootlin gcc 9.3 toolchain, glibc 2.28+)
 - linux-armv7, linux-armv7_softfp, linux-arm64, linux-x64, linux-x86 (gcc 10, glibc 2.28+)
 - windows-x64, windows-x86 (mingw-w64, gcc 10; Go requires Windows 10+)
 
@@ -64,7 +64,7 @@ See the `Makefile` for exact versions and checksums:
 + OPENSSL_VERSION = 1.1.1w
 + SWIG_VERSION = 4.6.0
 + GOLANG_VERSION = 1.27.4
-+ LIBTORRENT_VERSION = RC_1_1 (760f94862ef6b76a13bba0a68d55ca6507aef7c2)
++ LIBTORRENT_VERSION = v1.2.20 (2e537ee7afcfa92d02862d81c53db2a363bfdd1e)
 
 
 # Download and Build

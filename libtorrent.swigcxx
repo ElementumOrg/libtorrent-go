@@ -1,5 +1,18 @@
 %module libtorrent
 
+%begin %{
+// Keeps Linux builds on glibc 2.28: GCC 10+ libstdc++ built against glibc 2.30+ headers calls pthread_*_clock* (glibc 2.30),
+// without these switches it uses the older calls. Same in docker/scripts/build-libtorrent.sh.
+#if defined(__has_include)
+#if __has_include(<bits/c++config.h>)
+#include <bits/c++config.h>
+#undef _GLIBCXX_USE_PTHREAD_COND_CLOCKWAIT
+#undef _GLIBCXX_USE_PTHREAD_MUTEX_CLOCKLOCK
+#undef _GLIBCXX_USE_PTHREAD_RWLOCK_CLOCKLOCK
+#endif
+#endif
+%}
+
 #pragma SWIG nowarn=204 // CPP #warning, ""unknown OS, assuming BSD"", ""unknown platform, assuming the longest path is 255"".
 #pragma SWIG nowarn=302 // Identifier 'GetCArray' redefined (ignored) (Renamed from 'get_c_array'), previous definition of 'GetCArray' (Renamed from 'get_c_array').
 #pragma SWIG nowarn=312 // Nested union not currently supported (ignored).
@@ -25,6 +38,8 @@
 #define BOOST_NO_TYPEID
 #define TORRENT_NO_DEPRECATE
 #define BOOST_SYSTEM_CONSTEXPR
+// SWIG cannot parse user-defined literals: "3_bit" becomes "3" (flags are wrapped by name, so the value does not matter)
+#define _bit
 
 namespace std {
     // Used by file_storage::add_file(..., std::time_t mtime, ...)
@@ -47,7 +62,6 @@ namespace libtorrent
     class time_duration;
 
     time_duration milliseconds(int64_t n);
-    time_duration seconds(int64_t n);
 }
 
 %include "interfaces/renames.i"
@@ -92,9 +106,15 @@ namespace libtorrent
 
 // Libtorrent headers
 %include <libtorrent/config.hpp>
-%include <libtorrent/export.hpp>
+%include <libtorrent/aux_/export.hpp>
+// Drop the "inline namespace v1_2" for SWIG, so classes keep the libtorrent:: name (C++ resolves it the same)
+#undef TORRENT_VERSION_NAMESPACE_2
+#undef TORRENT_VERSION_NAMESPACE_2_END
+#define TORRENT_VERSION_NAMESPACE_2
+#define TORRENT_VERSION_NAMESPACE_2_END
 %include <libtorrent/version.hpp>
-%include <libtorrent/build_config.hpp>
+
+%include "interfaces/types.i"
 
 // Libtorrent includes
 %include "interfaces/libtorrent/operations.i"
@@ -126,7 +146,6 @@ namespace libtorrent
 %include "interfaces/libtorrent/create_torrent.i"
 %include "interfaces/libtorrent/io_service.i"
 %include "interfaces/libtorrent/ip_filter.i"
-%include "interfaces/libtorrent/dht.i"
 %include "interfaces/libtorrent/bandwidth_limit.i"
 %include "interfaces/libtorrent/peer_class.i"
 %include "interfaces/libtorrent/peer_class_type_filter.i"

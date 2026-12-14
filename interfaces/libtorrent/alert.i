@@ -8,6 +8,7 @@
 %ignore libtorrent::torrent_log_alert;
 %ignore libtorrent::stats_alert;
 %ignore libtorrent::picker_log_alert;
+%ignore libtorrent::dht_log_alert::dht_log_alert; // takes a va_list
 
 %{
     using libtorrent::time_point;

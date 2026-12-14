@@ -44,7 +44,7 @@ func main() {
 	settings := lt.NewSettingsPack()
 	defer lt.DeleteSettingsPack(settings)
 
-	session, err := lt.NewSession(settings, int(lt.WrappedSessionHandleAddDefaultPlugins))
+	session, err := lt.NewSession(settings, lt.WrappedSessionHandleAddDefaultPlugins)
 	if err != nil {
 		panic(fmt.Sprintf("Can't create session: %v", err))
 	}
@@ -152,7 +152,7 @@ func main() {
 					continue
 				}
 
-				torrentStatus := torrentHandle.Status(uint(lt.WrappedTorrentHandleQueryName))
+				torrentStatus := torrentHandle.Status(lt.WrappedTorrentHandleQueryName)
 				status := StatusStrings[int(torrentStatus.GetState())]
 
 				torrentName := torrentStatus.GetName()
