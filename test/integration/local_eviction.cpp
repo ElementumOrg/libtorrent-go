@@ -39,6 +39,9 @@ int main() try {
                      lt::settings_pack::enable_natpmp, lt::settings_pack::enable_upnp})
         settings.set_bool(key, false);
     settings.set_int(lt::settings_pack::cache_size, 0);
+    // Keep the loopback peer available between changes to the wanted set.
+    settings.set_bool(lt::settings_pack::close_redundant_connections, false);
+    settings.set_int(lt::settings_pack::min_reconnect_time, 1);
     lt::session seed(settings), client(settings);
     lt::add_torrent_params params;
     params.ti = std::make_shared<lt::torrent_info>(metadata.data(), int(metadata.size()));
@@ -70,14 +73,23 @@ int main() try {
     wait_for("initial download failed", [&]{ return h.have_piece(first); });
     verify();
 
-    // Request more pieces than fit. Eviction resets priority before notifying the picker.
-    for (int i = 1; i <= storage->buffer_size && i < count; ++i)
+    // Keep piece 0 in the reader range until the other slots have filled.
+    storage->update_reader_pieces({0});
+    for (int i = 1; i < storage->buffer_size; ++i)
         h.piece_priority(lt::piece_index_t{i}, lt::default_priority);
     connect();
+    wait_for("non-reader not evicted", [&]{
+        for (int i = 1; i < storage->buffer_size; ++i)
+            if (h.piece_priority(lt::piece_index_t{i}) == lt::dont_download) return true;
+        return false;
+    });
+    if (!h.have_piece(first)) throw std::runtime_error("active reader evicted");
+    storage->update_reader_pieces({});
+    // With no active reader, piece 0 is now the oldest candidate.
+    h.piece_priority(lt::piece_index_t{storage->buffer_size}, lt::default_priority);
+    connect();
     wait_for("piece 0 not evicted", [&]{ return h.piece_priority(first) == lt::dont_download; });
-    if (storage->get_read_buffer(&storage->pieces[0]))
-        throw std::runtime_error("piece 0 still buffered");
-    // A missing-buffer read would itself call restore_piece and mask a bug.
+    // A missing-buffer read would itself call sync_piece and mask a bug.
     wait_for("picker still has evicted piece 0", [&]{ return !h.have_piece(first); });
     h.piece_priority(first, lt::top_priority);
     connect();

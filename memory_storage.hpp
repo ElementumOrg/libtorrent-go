@@ -12,7 +12,6 @@
 #include <boost/dynamic_bitset.hpp>
 #include <boost/thread/mutex.hpp>
 
-#include <libtorrent/aux_/session_interface.hpp>
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/bencode.hpp>
 #include <libtorrent/storage.hpp>
@@ -24,6 +23,7 @@
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_handle.hpp>
 #include <libtorrent/torrent.hpp>
+#include <libtorrent/aux_/session_interface.hpp>
 #include <libtorrent/piece_picker.hpp>
 #include <libtorrent/units.hpp>
 #include <libtorrent/aux_/path.hpp>
@@ -53,14 +53,11 @@ namespace libtorrent {
 
                 int size;
                 int bi;
-                // A new allocation invalidates an outstanding eviction for this slot.
-#ifndef SWIG
-                std::shared_ptr<int> eviction;
-#endif
                 bool is_completed;
                 bool is_read;
+                Bitset blocks; // blocks that the buffer holds
 
-                memory_piece(int i, int length) : index(i), length(length) {
+                memory_piece(int i, int length) : index(i), length(length), blocks((length + default_block_size - 1) / default_block_size) {
                         size = 0;
                         bi = -1;
                         is_completed = false;
@@ -71,11 +68,23 @@ namespace libtorrent {
                         return bi != -1;
                 };
 
+                // A piece can get a new buffer after it lost the old one, so a buffer alone does not mean that the data is there
+                bool holds(int offset, int size) {
+                        if (!is_buffered()) return false;
+
+                        int const end = std::min(offset + size, length);
+                        for (int b = offset / default_block_size; b * default_block_size < end; b++) {
+                                if (!blocks.test(b)) return false;
+                        }
+                        return true;
+                }
+
                 void reset() {
                         bi = -1;
                         is_completed = false;
                         is_read = false;
                         size = 0;
+                        blocks.reset();
 
                         // if (is_logging) {
                         //         std::cerr << "INFO Freeing piece " << index << std::endl;
@@ -120,8 +129,9 @@ namespace libtorrent {
         struct memory_storage : storage_interface
         {
         private:
+                // Guards everything below. The network thread takes it too, so never call a torrent_handle while holding it:
+                // most of its methods wait for the network thread.
                 boost::mutex m_mutex;
-                boost::mutex r_mutex;
         public:
                 Bitset reader_pieces;
                 Bitset reserved_pieces;
@@ -192,12 +202,12 @@ namespace libtorrent {
                 void initialize(storage_error& ec) override {}
 
                 boost::int64_t get_memory_size() {
-                        boost::unique_lock<boost::mutex> lock(m_mutex);
                         return capacity;
                 }
 
                 void set_memory_size(boost::int64_t s) {
                         boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+
                         if (s <= capacity) return;
 
                         capacity = s;
@@ -231,25 +241,28 @@ namespace libtorrent {
 
                 int read(char* read_buf, int size, int piece, int offset) {
                         if (!is_initialized) return 0;
-                        boost::unique_lock<boost::mutex> copy_lock(m_mutex);
+
+                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
                         is_reading = true;
 
                         if (is_logging) {
                                 printf("Read start: %d, off: %d, size: %d \n", piece, offset, size);
                         };
 
-                        if (!get_buffer_locked(&pieces[piece], false)) {
+                        if (!pieces[piece].is_buffered()) {
                                 if (is_logging) {
                                         std::cerr << "INFO nobuffer: " << piece << ", off: " << offset << std::endl;
                                 };
-                                restore_piece(piece);
+                                scoped_lock.unlock();
+                                sync_piece(piece);
                                 return -1;
                         };
                         if (pieces[piece].size < pieces[piece].length) {
                                 if (is_logging) {
                                         std::cerr << "INFO less: " << piece << ", off: " << offset << ", size: " << pieces[piece].size << ", length: " << pieces[piece].length << std::endl;
                                 };
-                                restore_piece(piece);
+                                scoped_lock.unlock();
+                                sync_piece(piece);
                                 return -1;
                         };
 
@@ -276,17 +289,25 @@ namespace libtorrent {
                 {
                         int const piece = static_cast<int>(pi);
                         if (!is_initialized) return 0;
-                        boost::unique_lock<boost::mutex> copy_lock(m_mutex);
 
                         if (is_logging) {
                                 std::cerr << "INFO readv in  p: " << piece << ", off: " << offset << std::endl;
                         };
 
-                        if (!get_buffer_locked(&pieces[piece], false)) {
+                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+
+                        if (!pieces[piece].holds(offset, bufs_size(bufs))) {
                                 if (is_logging) {
                                         std::cerr << "INFO noreadbuffer: " << piece << std::endl;
                                 };
-                                return 0;
+
+                                scoped_lock.unlock();
+                                sync_piece(piece);
+
+                                // libtorrent ignores this error, while missing data fails the hash check and bans the peers that sent the piece
+                                ec.ec = boost::asio::error::operation_aborted;
+                                ec.operation = operation_t::file_read;
+                                return -1;
                         };
 
                         int file_offset = offset;
@@ -329,13 +350,26 @@ namespace libtorrent {
                         };
 
                         if (!is_initialized) return 0;
-                        boost::unique_lock<boost::mutex> copy_lock(m_mutex);
 
-                        if (!get_buffer_locked(&pieces[piece], true)) {
+                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+
+                        // Asking for the priority waits for the network thread, so do it only when the piece needs a buffer
+                        bool is_wanted = true;
+                        if (is_reading && !pieces[piece].is_buffered()) {
+                                scoped_lock.unlock();
+                                is_wanted = is_readered(piece);
+                                scoped_lock.lock();
+                        }
+
+                        if (!get_write_buffer(&pieces[piece], is_wanted)) {
                                 if (is_logging) {
                                         std::cerr << "INFO nowritebuffer: " << piece << std::endl;
                                 };
-                                return 0;
+                                scoped_lock.unlock();
+
+                                // Not an error for libtorrent: it could have checked the hash already, and would count the piece as passed forever
+                                sync_piece(piece);
+                                return bufs_size(bufs);
                         };
 
                         int size = bufs_size(bufs);
@@ -358,11 +392,20 @@ namespace libtorrent {
                                         << ", bs: " << buffers[pieces[piece].bi].buffer.size() << ", res: " << size << "=" << n << std::endl;
                         }; 
 
-                        pieces[piece].size += n;
+                        // Blocks come one by one, and a piece that failed its hash check is written again
+                        for (int b = offset / default_block_size; b * default_block_size < offset + n; b++) {
+                                if (pieces[piece].blocks.test(b)) continue;
+
+                                pieces[piece].blocks.set(b);
+                                pieces[piece].size += std::min(int(default_block_size), pieces[piece].length - b * default_block_size);
+                        }
                         buffers[pieces[piece].bi].accessed = now();
 
-                        if (buffer_used >= buffer_limit) {
-                                trim_locked(piece);
+                        bool const is_full = buffer_used >= buffer_limit;
+                        scoped_lock.unlock();
+
+                        if (is_full) {
+                                trim(piece);
                         }
 
                         return n;
@@ -397,53 +440,17 @@ namespace libtorrent {
                         , storage_error& ec) override {}
 
                 void set_torrent_handle(libtorrent::torrent_handle* h) {
+                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
                         m_handle = *h;
                 }
 
-                bool get_read_buffer(memory_piece* p) {
-                        return get_buffer(p, false);
-                };
-
-                bool get_write_buffer(memory_piece* p) {
-                        return get_buffer(p, true);
-                };
-
-                bool get_buffer(memory_piece *p, bool is_write) {
-                        boost::unique_lock<boost::mutex> lock(m_mutex);
-                        return get_buffer_locked(p, is_write);
-                }
-
-                void trim(int pi) {
-                        boost::unique_lock<boost::mutex> lock(m_mutex);
-                        trim_locked(pi);
-                }
-
-                std::string get_buffer_info() {
-                        boost::unique_lock<boost::mutex> lock(m_mutex);
-                        return get_buffer_info_locked();
-                }
-
-                int find_last_buffer(int pi, bool check_read) {
-                        boost::unique_lock<boost::mutex> lock(m_mutex);
-                        return find_last_buffer_locked(pi, check_read);
-                }
-
-                void remove_piece(int bi) {
-                        boost::unique_lock<boost::mutex> lock(m_mutex);
-                        remove_piece_locked(bi);
-                }
-
         private:
-                // Caller holds m_mutex from lookup through copy and bookkeeping.
-                bool get_buffer_locked(memory_piece* p, bool is_write) {
+                // Assigns a buffer to a piece that has none. m_mutex must be locked
+                bool get_write_buffer(memory_piece *p, bool is_wanted) {
                         if (p->is_buffered()) return true;
-                        if (!is_write) return false;
 
                         // Check if piece is not in reader ranges and avoid allocation
-                        if (is_reading && !is_readered(p->index)) {
-                                restore_piece(p->index);
-                                return false;
-                        }
+                        if (is_reading && !is_wanted) return false;
 
                         for (int i = 0; i < buffer_size; i++) {
                                 if (buffers[i].is_used) {
@@ -454,7 +461,6 @@ namespace libtorrent {
                                         std::cerr << "INFO Setting buffer " << buffers[i].index << " to piece " << p->index << std::endl;
                                 };
 
-                                std::atomic_store(&p->eviction, std::shared_ptr<int>{});
                                 buffers[i].is_used = true;
                                 buffers[i].pi = p->index;
                                 buffers[i].accessed = now();
@@ -466,7 +472,6 @@ namespace libtorrent {
 
                                 // If we are placing permanent buffer entry - we should reduce the limit,
                                 // to propely check for the usage.
-                                boost::unique_lock<boost::mutex> ranges(r_mutex);
                                 if (reserved_pieces.test(p->index)) {
                                         buffer_limit--;
                                 } else {
@@ -479,41 +484,38 @@ namespace libtorrent {
                         return p->is_buffered();
                 };
 
-                void trim_locked(int pi) {
-                        if (capacity < 0 || buffer_used < buffer_limit) {
-                                return;
-                        };
+                void trim(int pi) {
+                        libtorrent::torrent_handle const h = handle();
+                        std::vector<download_priority_t> priorities;
+                        if (h.is_valid()) priorities = h.get_piece_priorities();
 
-                        while (buffer_used >= buffer_limit) {
+                        std::vector<std::pair<int, bool>> removed;
+                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+
+                        while (capacity >= 0 && buffer_used >= buffer_limit) {
                                 if (is_logging) {
-                                        std::cerr << "INFO Trimming " << buffer_used << " to " << buffer_limit << " with reserved " << buffer_reserved << ", " << get_buffer_info_locked() << std::endl;
+                                        std::cerr << "INFO Trimming " << buffer_used << " to " << buffer_limit << " with reserved " << buffer_reserved << ", " << get_buffer_info() << std::endl;
                                 };
 
-                                {
-                                        int bi = find_last_buffer_locked(pi, true);
-                                        if (bi != -1) {
-                                                if (is_logging) {
-                                                        std::cerr << "INFO Removing non-read piece: " << buffers[bi].pi << ", buffer:" << bi << std::endl;
-                                                };
-                                                remove_piece_locked(bi);
-                                                continue;
-                                        }
-                                }
+                                // Drop unwanted pieces first, then prefer pieces outside active reader ranges.
+                                int bi = find_last_buffer(pi, &priorities);
+                                bool const is_wanted = bi == -1;
+                                if (is_wanted) bi = find_last_buffer(pi, nullptr, true);
+                                if (bi == -1) bi = find_last_buffer(pi, nullptr);
+                                if (bi == -1) break;
 
-                                int bi = find_last_buffer_locked(pi, false);
-                                if (bi != -1) {
-                                        if (is_logging) {
-                                                std::cerr << "INFO Removing LRU piece: " << buffers[bi].pi << ", buffer:" << bi << std::endl;
-                                        };
-                                        remove_piece_locked(bi);
-                                        continue;
-                                }
-                                // No eligible victim (all remaining buffers are reserved).
-                                break;
+                                if (is_logging) {
+                                        std::cerr << "INFO Removing piece: " << buffers[bi].pi << ", buffer:" << bi << std::endl;
+                                };
+                                removed.push_back(std::make_pair(buffers[bi].pi, is_wanted));
+                                remove_piece(bi);
                         }
+
+                        scoped_lock.unlock();
+                        for (auto const& r : removed) sync_piece(r.first, r.second);
                 };
 
-                std::string get_buffer_info_locked() {
+                std::string get_buffer_info() {
                         std::string result = "";
                         
                         for (int i = 0; i < buffers.size(); i++) 
@@ -527,17 +529,18 @@ namespace libtorrent {
                         return result;
                 };
 
-                int find_last_buffer_locked(int pi, bool check_read) {
+                // With priorities, looks only for pieces that are not wanted. m_mutex must be locked
+                int find_last_buffer(int pi, std::vector<download_priority_t> const* priorities, bool skip_readers = false) {
                         int bi = -1;
                         boost::posix_time::ptime minTime = now();
-                        boost::unique_lock<boost::mutex> scoped_lock(r_mutex);
 
                         for (int i = 0; i < buffers.size(); i++) 
                         {
                                 if (buffers[i].is_used && buffers[i].is_assigned() 
                                         && !is_reserved(buffers[i].pi) 
                                         && buffers[i].pi != pi
-                                        && (!check_read || !reader_pieces.test(buffers[i].pi))
+                                        && (!skip_readers || !reader_pieces.test(buffers[i].pi))
+                                        && (!priorities || (buffers[i].pi < int(priorities->size()) && (*priorities)[buffers[i].pi] == dont_download))
                                         && buffers[i].accessed < minTime) {
                                         bi = buffers[i].index;
                                         minTime = buffers[i].accessed;
@@ -547,40 +550,130 @@ namespace libtorrent {
                         return bi;
                 }
 
-                void remove_piece_locked(int bi) {
+                // m_mutex must be locked. Call sync_piece after unlocking it
+                void remove_piece(int bi) {
                         int pi = buffers[bi].pi;
 
                         buffers[bi].reset();
                         buffer_used--;
-                        
+
                         if (pi != -1 && pi < piece_count) {
                                 pieces[pi].reset();
-                                restore_piece(pi);
                         }
                 }
-                
-        public:
-                void restore_piece(int pi) {
-                        if (pi < 0 || pi >= piece_count) return;
-                        auto tor = m_handle.native_handle();
-                        if (!tor) return;
 
-                        // Never mutate the picker on a disk or HTTP thread. Do not
-                        // capture storage: a refill or teardown cancels this drop.
-                        auto token = std::make_shared<int>(pi);
-                        std::atomic_store(&pieces[pi].eviction, token);
-                        std::weak_ptr<int> pending(token);
-                        token.reset();
-                        tor->session().get_io_service().post([tor, pending]() {
-                                auto index = pending.lock();
-                                if (!index || tor->is_aborted() || !tor->has_picker()) return;
-                                piece_index_t const piece(*index);
-                                tor->reset_piece_deadline(piece);
-                                tor->picker().set_piece_priority(piece, dont_download);
-                                tor->picker().we_dont_have(piece);
+                // Makes libtorrent forget a piece that it has, or has blocks of, but the storage does not hold anymore.
+                // With is_disabled the piece is not downloaded again until its priority is set: there is no memory for it.
+                // The piece picker belongs to the network thread, while this is called by disk threads and by the reader.
+                void sync_piece(int pi, bool is_disabled = false) {
+                        std::shared_ptr<libtorrent::torrent> t = handle().native_handle();
+                        if (!t) return;
+
+                        std::weak_ptr<libtorrent::torrent> wt = t;
+                        std::weak_ptr<storage_interface> ws = shared_from_this();
+                        t->session().get_io_service().post([wt, ws, pi, is_disabled] {
+                                std::shared_ptr<libtorrent::torrent> t = wt.lock();
+                                std::shared_ptr<storage_interface> s = ws.lock();
+                                if (t && s) static_cast<memory_storage*>(s.get())->on_sync_piece(*t, pi, is_disabled);
                         });
                 }
 
+                // Runs on the network thread
+                void on_sync_piece(libtorrent::torrent& t, int pi, bool is_disabled) {
+                        if (t.is_aborted() || !t.has_picker() || !t.has_storage()) return;
+
+                        piece_index_t const index(pi);
+                        piece_picker& picker = t.picker();
+                        piece_picker::downloading_piece dp;
+                        picker.piece_info(index, dp);
+
+                        // libtorrent counts a piece twice when it passed the hash check and gets priority 0 before it is written. The torrent
+                        // can become finished by that with wanted pieces missing, and would not look for peers that have them
+                        if (t.state() == torrent_status::finished && !t.is_finished()) {
+                                t.resume_download();
+                        }
+
+                        {
+                                boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+                                memory_piece& p = pieces[pi];
+                                if (is_lost(picker, dp, p)) {
+                                        // What is left of the piece is of no use
+                                        if (p.is_buffered() && !is_reserved(pi)) {
+                                                remove_piece(p.bi);
+                                        } else {
+                                                p.size = 0;
+                                                p.blocks.reset();
+                                        }
+                                        picker.lock_piece(index);
+                                } else if (dp.writing == 0 || p.blocks.all()) {
+                                        return;
+                                }
+                        }
+
+                        // Like torrent::piece_failed: disk threads can still hash the cached blocks of the piece, so it has to leave the cache
+                        // before it is downloaded again. This also waits for the writes that are not reported yet: they would mark their
+                        // blocks as finished after the piece is reset
+                        std::weak_ptr<libtorrent::torrent> wt = t.shared_from_this();
+                        std::weak_ptr<storage_interface> ws = shared_from_this();
+                        t.session().disk_thread().async_clear_piece(t.storage(), index, [wt, ws, is_disabled](piece_index_t i) {
+                                std::shared_ptr<libtorrent::torrent> t = wt.lock();
+                                std::shared_ptr<storage_interface> s = ws.lock();
+                                if (t && s) static_cast<memory_storage*>(s.get())->on_piece_cleared(*t, static_cast<int>(i), is_disabled);
+                        });
+                        t.session().deferred_submit_jobs();
+                }
+
+                // Runs on the network thread
+                void on_piece_cleared(libtorrent::torrent& t, int pi, bool is_disabled) {
+                        if (t.is_aborted() || !t.has_picker()) return;
+
+                        piece_index_t const index(pi);
+                        piece_picker& picker = t.picker();
+                        piece_picker::downloading_piece dp;
+                        picker.piece_info(index, dp);
+
+                        {
+                                boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+                                if (!is_lost(picker, dp, pieces[pi])) return;
+
+                                // Blocks that were requested before came in meanwhile
+                                if (dp.writing > 0 || pieces[pi].blocks.any()) {
+                                        scoped_lock.unlock();
+                                        sync_piece(pi, is_disabled);
+                                        return;
+                                }
+                        }
+
+                        if (is_logging) {
+                                std::cerr << "INFO Restoring piece: " << pi << std::endl;
+                        };
+                        download_priority_t const priority = picker.piece_priority(index);
+                        t.reset_piece_deadline(index);
+                        picker.set_piece_priority(index, dont_download);
+                        picker.we_dont_have(index);
+
+                        // Through the torrent, which starts to download again if it was finished
+                        if (!is_disabled) t.set_piece_priority(index, priority);
+                }
+
+                // Whether libtorrent counts on blocks that the storage does not hold. m_mutex must be locked
+                static bool is_lost(piece_picker const& picker, piece_picker::downloading_piece const& dp, memory_piece const& p) {
+                        if (picker.have_piece(dp.index)) return !p.blocks.all();
+                        if (dp.finished == 0) return false;
+
+                        auto const info = picker.blocks_for_piece(dp);
+                        for (int b = 0; b < int(p.blocks.size()); b++) {
+                                if (info[b].state == piece_picker::block_info::state_finished && !p.blocks.test(b)) return true;
+                        }
+                        return false;
+                }
+
+                libtorrent::torrent_handle handle() {
+                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+                        return m_handle;
+                }
+
+        public:
                 void enable_logging() {
                         is_logging = true;
                 }
@@ -592,7 +685,7 @@ namespace libtorrent {
                 void update_reader_pieces(std::vector<int> pieces) {
                         if (!is_initialized) return;
 
-                        boost::unique_lock<boost::mutex> scoped_lock(r_mutex);
+                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
                         reader_pieces.reset();
                         for (int i = 0; i < pieces.size(); i++) {
                                 reader_pieces.set(pieces[i]);
@@ -602,7 +695,7 @@ namespace libtorrent {
                 void update_reserved_pieces(std::vector<int> pieces) {
                         if (!is_initialized) return;
 
-                        boost::unique_lock<boost::mutex> scoped_lock(r_mutex);
+                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
                         buffer_reserved = 0;
                         reserved_pieces.reset();
                         for (int i = 0; i < pieces.size(); i++) {
@@ -617,15 +710,17 @@ namespace libtorrent {
                         return reserved_pieces.test(index);
                 };
 
+                // Waits for the network thread
                 bool is_readered(int index) {
                         if (!is_initialized) return false;
-                        
-                        if (!m_handle.is_valid()) {
+
+                        libtorrent::torrent_handle const h = handle();
+                        if (!h.is_valid()) {
                                 std::cerr << "INFO no handle" << std::endl;
                                 return true;
                         }
 
-                        return m_handle.piece_priority(piece_index_t(index)) != dont_download;
+                        return h.piece_priority(piece_index_t(index)) != dont_download;
                         // return reader_pieces.test(index);
                 };
         };

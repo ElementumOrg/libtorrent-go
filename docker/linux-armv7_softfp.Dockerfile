@@ -54,3 +54,7 @@ ENV LT_PTHREADS="TRUE"
 ENV LT_FLAGS="-fPIC"
 ENV LT_CXXFLAGS="-std=c++14 -Wno-psabi -march=armv7-a -mfloat-abi=softfp"
 RUN ./build-libtorrent.sh
+
+# Links libstdc++ statically: this toolchain's one is built for ARMv5 and gives the std::exception_ptr symbols
+# a version (CXXABI_1.3.11) that the libstdc++ of ARMv7 devices, like LG webOS, does not have
+RUN rm "$(${CROSS_TRIPLE}-g++ -print-file-name=libstdc++.so)"

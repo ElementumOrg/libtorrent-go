@@ -282,6 +282,8 @@ env:
 		-t $(PROJECT)/$(DOCKER_IMAGE):$(PLATFORM) \
 		-f docker/$(PLATFORM).Dockerfile docker
 
+# One image at a time: each build already compiles on all cores, several at once run out of memory
+envs: JOBS = 1
 envs:
 	$(MAKE) -j$(JOBS) --output-sync=target $(addprefix env-,$(PLATFORMS))
 

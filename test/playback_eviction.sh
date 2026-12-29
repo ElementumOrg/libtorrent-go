@@ -1,6 +1,5 @@
 #!/bin/sh
-# Compile the production eviction methods in isolation with a recording picker.
-# Pass memory_storage.hpp from another revision to compare the two APIs.
+# Compile the production eviction methods in isolation with a recording sync hook.
 set -eu
 header=${1:-memory_storage.hpp}
 dir=$(mktemp -d)
@@ -18,7 +17,11 @@ cat <<'CPP'
 #include <cstring>
 #include <vector>
 using open_mode_t = int;
-struct storage_error {};
+#include <boost/asio/error.hpp>
+using Bitset = boost::dynamic_bitset<>;
+constexpr int default_block_size = 16384;
+enum class operation_t { file_read };
+struct storage_error { boost::system::error_code ec; operation_t operation; };
 struct iovec_t {
     char* ptr;
     int length = 1;
@@ -33,34 +36,22 @@ int bufs_size(span<iovec_t const> const& v) {
 }
 using piece_index_t = int;
 constexpr int dont_download = 0;
-struct Probe {
-    int priority[3] = {7, 7, 7};
-    int dropped = -1, reset = -1;
-    std::thread::id caller;
-    std::function<void()> queued;
-    Probe* native_handle() { return this; }
-    Probe& session() { return *this; }
-    Probe& get_io_service() { return *this; }
-    void post(std::function<void()> f) { queued = std::move(f); }
-    void drain() { if (queued) queued(); }
-    bool is_aborted() const { return false; }
-    bool has_picker() const { return true; }
-    Probe* operator->() { return this; }
-    explicit operator bool() const { return true; }
+using download_priority_t = int;
+namespace libtorrent {
+struct torrent_handle {
     bool is_valid() const { return true; }
-    int piece_priority(int pi) const { return priority[pi]; }
-    Probe& picker() { return *this; }
-    void reset_piece_deadline(int pi) { reset = pi; }
-    void set_piece_priority(int pi, int p) { priority[pi] = p; }
-    void we_dont_have(int pi) { dropped = pi; caller = std::this_thread::get_id(); }
+    int piece_priority(int) const { return 7; }
+    std::vector<int> get_piece_priorities() const { return {7, 7, 7}; }
 };
+}
 CPP
 sed -n '/boost::posix_time::ptime now()/,/struct memory_storage :/p' "$header" | sed '$d'
 cat <<'CPP'
 struct Storage {
-    Probe m_handle;
-    Probe* t = &m_handle;
-    boost::mutex m_mutex, r_mutex;
+    int dropped = -1;
+    libtorrent::torrent_handle handle() { return {}; }
+    void sync_piece(int pi, bool = false) { dropped = pi; }
+    boost::mutex m_mutex;
     bool is_initialized = true, is_logging = false, is_reading = false;
     int buffer_size = 2, piece_length = 1;
     bool resize_on_copy = false;
@@ -96,7 +87,7 @@ CPP
 sed -n '/void set_memory_size(/,/^                }/p' "$header"
 sed -n '/int read(char\* read_buf/,/void rename_file(/p' "$header" |
     sed '$d; s/) override/) /; s/std::memcpy(/checked_copy(/g; s/memcpy(/checked_copy(/g'
-sed -n '/bool get_read_buffer(memory_piece/,/void enable_logging()/p' "$header" | sed '$d'
+sed -n '/bool get_write_buffer(memory_piece/,/.*Makes libtorrent forget/p' "$header" | sed '$d'
 sed -n '/bool is_reserved(int index)/,/^        };/p' "$header"
 cat <<'CPP'
 bool copy_safe(int mode, bool resize = false) {
@@ -104,6 +95,7 @@ bool copy_safe(int mode, bool resize = false) {
     s.resize_on_copy = resize;
     if (mode == 3) s.trim(2); // writev must allocate and trim under one lock
     s.pieces[1].size = 1;
+    s.pieces[1].blocks.set();
     s.buffers[1].buffer[0] = 'a';
     char byte = 'b';
     storage_error ec;
@@ -123,7 +115,9 @@ bool roundtrip_after_eviction() {
     constexpr int size = 8 * 1024 * 1024;
     Storage s;
     storage_error ec;
-    s.pieces[1].length = s.piece_length = size;
+    s.pieces[1] = memory_piece(1, size);
+    s.pieces[1].bi = 1;
+    s.piece_length = size;
     for (auto& b : s.buffers) b.buffer.resize(size);
     std::vector<char> src(size), dst(size);
     for (int pass = 0; pass < 4; ++pass) {
@@ -137,8 +131,6 @@ bool roundtrip_after_eviction() {
             if (s.writev(block, 1, off, 0, ec) != size / 2) return false;
         }
         s.buffer_limit = 2;
-        s.m_handle.drain();
-        if (s.m_handle.dropped != -1) return false;
         span<iovec_t const> out{{dst.data(), size}};
         if (s.readv(out, 1, 0, 0, ec) != size || dst != src) return false;
         std::fill(dst.begin(), dst.end(), 0);
@@ -150,33 +142,20 @@ int main() {
     Storage control;
     control.reserved_pieces.set(0);
     control.trim(2);
-    control.m_handle.drain();
-    if (control.m_handle.dropped != 1) return 2;
+    if (control.dropped != 1) return 2;
     std::cout << "PASS reserved piece retained\n";
     Storage s;
-    std::thread disk([&]{ s.trim(2); });
-    auto worker = disk.get_id();
-    disk.join();
-    auto& p = s.m_handle;
-    p.drain();
-    std::cout << "reader=0, other=1, evicted=" << p.dropped << ", reset=" << p.reset
-              << ", reader priority=" << p.priority[0] << "\n";
-    if (p.dropped < 0 || p.reset != p.dropped || p.priority[p.dropped] != 0) {
-        std::cerr << "invalid probe: no complete eviction observed\n";
-        return 2;
-    }
-    bool lost = p.dropped == 0;
-    bool direct = p.caller == worker || p.caller != std::this_thread::get_id();
-    std::cout << (lost ? "FAIL" : "PASS") << " prefer non-reader with equal priority\n";
-    std::cout << (direct ? "FAIL" : "PASS") << " no picker mutation on trim worker\n";
-    Storage refill;
-    refill.trim(2);
-    int victim = refill.pieces[0].bi == -1 ? 0 : 1;
-    if (!refill.get_write_buffer(&refill.pieces[victim])) return 2;
-    refill.m_handle.drain();
-    bool stale = refill.m_handle.dropped != -1;
-    std::cout << (stale ? "FAIL" : "PASS") << " refill cancels queued eviction\n";
-    bool failed = lost || direct || stale;
+    s.trim(2);
+    bool failed = s.dropped != 1;
+    std::cout << (failed ? "FAIL " : "PASS ") << "prefer non-reader with equal priority\n";
+    Storage full;
+    full.reader_pieces.set();
+    full.trim(2);
+    if (full.dropped != 0) return 2;
+    Storage pinned;
+    pinned.reserved_pieces.set();
+    pinned.trim(2);
+    if (pinned.dropped != -1) return 2;
     char const* methods[] = {"read", "readv", "writev"};
     for (int i = 0; i < 3; ++i) {
         bool ok = copy_safe(i);
