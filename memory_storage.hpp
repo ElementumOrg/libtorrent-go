@@ -192,13 +192,13 @@ namespace libtorrent {
                 void initialize(storage_error& ec) override {}
 
                 boost::int64_t get_memory_size() {
+                        boost::unique_lock<boost::mutex> lock(m_mutex);
                         return capacity;
                 }
 
                 void set_memory_size(boost::int64_t s) {
-                        if (s <= capacity) return;
-
                         boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+                        if (s <= capacity) return;
 
                         capacity = s;
 
@@ -231,13 +231,14 @@ namespace libtorrent {
 
                 int read(char* read_buf, int size, int piece, int offset) {
                         if (!is_initialized) return 0;
+                        boost::unique_lock<boost::mutex> copy_lock(m_mutex);
                         is_reading = true;
 
                         if (is_logging) {
                                 printf("Read start: %d, off: %d, size: %d \n", piece, offset, size);
                         };
 
-                        if (!get_read_buffer(&pieces[piece])) {
+                        if (!get_buffer_locked(&pieces[piece], false)) {
                                 if (is_logging) {
                                         std::cerr << "INFO nobuffer: " << piece << ", off: " << offset << std::endl;
                                 };
@@ -275,12 +276,13 @@ namespace libtorrent {
                 {
                         int const piece = static_cast<int>(pi);
                         if (!is_initialized) return 0;
+                        boost::unique_lock<boost::mutex> copy_lock(m_mutex);
 
                         if (is_logging) {
                                 std::cerr << "INFO readv in  p: " << piece << ", off: " << offset << std::endl;
                         };
 
-                        if (!get_read_buffer(&pieces[piece])) {
+                        if (!get_buffer_locked(&pieces[piece], false)) {
                                 if (is_logging) {
                                         std::cerr << "INFO noreadbuffer: " << piece << std::endl;
                                 };
@@ -327,8 +329,9 @@ namespace libtorrent {
                         };
 
                         if (!is_initialized) return 0;
+                        boost::unique_lock<boost::mutex> copy_lock(m_mutex);
 
-                        if (!get_write_buffer(&pieces[piece])) {
+                        if (!get_buffer_locked(&pieces[piece], true)) {
                                 if (is_logging) {
                                         std::cerr << "INFO nowritebuffer: " << piece << std::endl;
                                 };
@@ -359,7 +362,7 @@ namespace libtorrent {
                         buffers[pieces[piece].bi].accessed = now();
 
                         if (buffer_used >= buffer_limit) {
-                                trim(piece);
+                                trim_locked(piece);
                         }
 
                         return n;
@@ -406,19 +409,35 @@ namespace libtorrent {
                 };
 
                 bool get_buffer(memory_piece *p, bool is_write) {
-                        if (p->is_buffered()) {
-                                return true;
-                        } else if (!is_write) {
-                                // Trying to lock and get to make sure we are not affected 
-                                // by write/read at the same time.
-                                boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
-                                return p->is_buffered();
-                        }
+                        boost::unique_lock<boost::mutex> lock(m_mutex);
+                        return get_buffer_locked(p, is_write);
+                }
 
-                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+                void trim(int pi) {
+                        boost::unique_lock<boost::mutex> lock(m_mutex);
+                        trim_locked(pi);
+                }
 
-                        // Once again checking in case we had multiple writes in parallel
+                std::string get_buffer_info() {
+                        boost::unique_lock<boost::mutex> lock(m_mutex);
+                        return get_buffer_info_locked();
+                }
+
+                int find_last_buffer(int pi, bool check_read) {
+                        boost::unique_lock<boost::mutex> lock(m_mutex);
+                        return find_last_buffer_locked(pi, check_read);
+                }
+
+                void remove_piece(int bi) {
+                        boost::unique_lock<boost::mutex> lock(m_mutex);
+                        remove_piece_locked(bi);
+                }
+
+        private:
+                // Caller holds m_mutex from lookup through copy and bookkeeping.
+                bool get_buffer_locked(memory_piece* p, bool is_write) {
                         if (p->is_buffered()) return true;
+                        if (!is_write) return false;
 
                         // Check if piece is not in reader ranges and avoid allocation
                         if (is_reading && !is_readered(p->index)) {
@@ -447,6 +466,7 @@ namespace libtorrent {
 
                                 // If we are placing permanent buffer entry - we should reduce the limit,
                                 // to propely check for the usage.
+                                boost::unique_lock<boost::mutex> ranges(r_mutex);
                                 if (reserved_pieces.test(p->index)) {
                                         buffer_limit--;
                                 } else {
@@ -459,35 +479,33 @@ namespace libtorrent {
                         return p->is_buffered();
                 };
 
-                void trim(int pi) {
+                void trim_locked(int pi) {
                         if (capacity < 0 || buffer_used < buffer_limit) {
                                 return;
                         };
 
-                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
-
                         while (buffer_used >= buffer_limit) {
                                 if (is_logging) {
-                                        std::cerr << "INFO Trimming " << buffer_used << " to " << buffer_limit << " with reserved " << buffer_reserved << ", " << get_buffer_info() << std::endl;
+                                        std::cerr << "INFO Trimming " << buffer_used << " to " << buffer_limit << " with reserved " << buffer_reserved << ", " << get_buffer_info_locked() << std::endl;
                                 };
 
                                 {
-                                        int bi = find_last_buffer(pi, true);
+                                        int bi = find_last_buffer_locked(pi, true);
                                         if (bi != -1) {
                                                 if (is_logging) {
                                                         std::cerr << "INFO Removing non-read piece: " << buffers[bi].pi << ", buffer:" << bi << std::endl;
                                                 };
-                                                remove_piece(bi);
+                                                remove_piece_locked(bi);
                                                 continue;
                                         }
                                 }
 
-                                int bi = find_last_buffer(pi, false);
+                                int bi = find_last_buffer_locked(pi, false);
                                 if (bi != -1) {
                                         if (is_logging) {
                                                 std::cerr << "INFO Removing LRU piece: " << buffers[bi].pi << ", buffer:" << bi << std::endl;
                                         };
-                                        remove_piece(bi);
+                                        remove_piece_locked(bi);
                                         continue;
                                 }
                                 // No eligible victim (all remaining buffers are reserved).
@@ -495,7 +513,7 @@ namespace libtorrent {
                         }
                 };
 
-                std::string get_buffer_info() {
+                std::string get_buffer_info_locked() {
                         std::string result = "";
                         
                         for (int i = 0; i < buffers.size(); i++) 
@@ -509,7 +527,7 @@ namespace libtorrent {
                         return result;
                 };
 
-                int find_last_buffer(int pi, bool check_read) {
+                int find_last_buffer_locked(int pi, bool check_read) {
                         int bi = -1;
                         boost::posix_time::ptime minTime = now();
                         boost::unique_lock<boost::mutex> scoped_lock(r_mutex);
@@ -529,7 +547,7 @@ namespace libtorrent {
                         return bi;
                 }
 
-                void remove_piece(int bi) {
+                void remove_piece_locked(int bi) {
                         int pi = buffers[bi].pi;
 
                         buffers[bi].reset();
@@ -541,6 +559,7 @@ namespace libtorrent {
                         }
                 }
                 
+        public:
                 void restore_piece(int pi) {
                         if (pi < 0 || pi >= piece_count) return;
                         auto tor = m_handle.native_handle();
