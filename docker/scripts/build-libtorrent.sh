@@ -13,6 +13,14 @@ fi
 tar -xzf ${LIBTORRENT_VERSION}.tar.gz
 rm ${LIBTORRENT_VERSION}.tar.gz
 cd libtorrent-`echo ${LIBTORRENT_VERSION} | sed 's/\\./_/g'`/
+if [[ "${CROSS_TRIPLE}" == *-linux-gnu* ]]; then
+  # Keeps the 2.5 KB random generator out of thread-local storage: a library loaded into a running process (Kodi)
+  # gets little of it, 32-bit ARM fails with "cannot allocate memory in static TLS block"
+  sed -i 's/^#include "libtorrent\/random.hpp"$/&\n#include <memory>/; s/thread_local static std::mt19937 rng(seed);/thread_local static std::unique_ptr<std::mt19937> const holder(new std::mt19937(seed));\n\t\t\tstd::mt19937\& rng = *holder;/' src/random.cpp
+  # Fails the build if a new libtorrent version changes this code
+  grep -q '^#include <memory>' src/random.cpp
+  grep -q 'rng = \*holder;' src/random.cpp
+fi
 ./autotool.sh
 sed -i 's/$PKG_CONFIG openssl --libs-only-/$PKG_CONFIG openssl --static --libs-only-/' ./configure
 if [ -v LT_OSXCROSS ]; then
