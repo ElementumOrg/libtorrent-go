@@ -74,7 +74,9 @@ int main() {
     if (control.m_handle.dropped != 1) return 2;
     std::cout << "PASS reserved piece retained\n";
     Storage s;
-    s.trim(2);
+    std::thread disk([&]{ s.trim(2); });
+    auto worker = disk.get_id();
+    disk.join();
     auto& p = s.m_handle;
     p.drain();
     std::cout << "reader=0, other=1, evicted=" << p.dropped << ", reset=" << p.reset
@@ -84,8 +86,17 @@ int main() {
         return 2;
     }
     bool lost = p.dropped == 0;
+    bool direct = p.caller == worker || p.caller != std::this_thread::get_id();
     std::cout << (lost ? "FAIL" : "PASS") << " prefer non-reader with equal priority\n";
-    return lost;
+    std::cout << (direct ? "FAIL" : "PASS") << " no picker mutation on trim worker\n";
+    Storage refill;
+    refill.trim(2);
+    int victim = refill.pieces[0].bi == -1 ? 0 : 1;
+    if (!refill.get_write_buffer(&refill.pieces[victim])) return 2;
+    refill.m_handle.drain();
+    bool stale = refill.m_handle.dropped != -1;
+    std::cout << (stale ? "FAIL" : "PASS") << " refill cancels queued eviction\n";
+    return lost || direct || stale;
 }
 CPP
 } > "$dir/probe.cpp"

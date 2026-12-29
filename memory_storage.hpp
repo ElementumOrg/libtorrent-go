@@ -12,6 +12,7 @@
 #include <boost/dynamic_bitset.hpp>
 #include <boost/thread/mutex.hpp>
 
+#include <libtorrent/aux_/session_interface.hpp>
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/bencode.hpp>
 #include <libtorrent/storage.hpp>
@@ -52,6 +53,10 @@ namespace libtorrent {
 
                 int size;
                 int bi;
+                // A new allocation invalidates an outstanding eviction for this slot.
+#ifndef SWIG
+                std::shared_ptr<int> eviction;
+#endif
                 bool is_completed;
                 bool is_read;
 
@@ -135,7 +140,6 @@ namespace libtorrent {
                 std::vector<memory_buffer> buffers;
 
                 libtorrent::torrent_handle m_handle;
-                libtorrent::torrent* t = nullptr;
 
                 bool is_logging;
                 bool is_initialized;
@@ -391,7 +395,6 @@ namespace libtorrent {
 
                 void set_torrent_handle(libtorrent::torrent_handle* h) {
                         m_handle = *h;
-                        t = h->native_handle().get();
                 }
 
                 bool get_read_buffer(memory_piece* p) {
@@ -432,6 +435,7 @@ namespace libtorrent {
                                         std::cerr << "INFO Setting buffer " << buffers[i].index << " to piece " << p->index << std::endl;
                                 };
 
+                                std::atomic_store(&p->eviction, std::shared_ptr<int>{});
                                 buffers[i].is_used = true;
                                 buffers[i].pi = p->index;
                                 buffers[i].accessed = now();
@@ -538,18 +542,24 @@ namespace libtorrent {
                 }
                 
                 void restore_piece(int pi) {
-                        if (!t) return;
+                        if (pi < 0 || pi >= piece_count) return;
+                        auto tor = m_handle.native_handle();
+                        if (!tor) return;
 
-                        // libtorrent::torrent* t = m_handle->native_handle().get();
-                        // if (!t) return;
-
-                        if (is_logging) {
-                                std::cerr << "INFO Restoring piece: " << pi << std::endl;
-                        };
-                        // t->picker().reset_piece(pi);
-                        t->reset_piece_deadline(piece_index_t(pi));
-                        t->picker().set_piece_priority(piece_index_t(pi), dont_download);
-                        t->picker().we_dont_have(piece_index_t(pi));
+                        // Never mutate the picker on a disk or HTTP thread. Do not
+                        // capture storage: a refill or teardown cancels this drop.
+                        auto token = std::make_shared<int>(pi);
+                        std::atomic_store(&pieces[pi].eviction, token);
+                        std::weak_ptr<int> pending(token);
+                        token.reset();
+                        tor->session().get_io_service().post([tor, pending]() {
+                                auto index = pending.lock();
+                                if (!index || tor->is_aborted() || !tor->has_picker()) return;
+                                piece_index_t const piece(*index);
+                                tor->reset_piece_deadline(piece);
+                                tor->picker().set_piece_priority(piece, dont_download);
+                                tor->picker().we_dont_have(piece);
+                        });
                 }
 
                 void enable_logging() {
