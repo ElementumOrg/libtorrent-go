@@ -467,7 +467,7 @@ namespace libtorrent {
                                         std::cerr << "INFO Trimming " << buffer_used << " to " << buffer_limit << " with reserved " << buffer_reserved << ", " << get_buffer_info() << std::endl;
                                 };
 
-                                if (!reader_pieces.empty()) {
+                                {
                                         int bi = find_last_buffer(pi, true);
                                         if (bi != -1) {
                                                 if (is_logging) {
@@ -486,6 +486,8 @@ namespace libtorrent {
                                         remove_piece(bi);
                                         continue;
                                 }
+                                // No eligible victim (all remaining buffers are reserved).
+                                break;
                         }
                 };
 
@@ -513,7 +515,7 @@ namespace libtorrent {
                                 if (buffers[i].is_used && buffers[i].is_assigned() 
                                         && !is_reserved(buffers[i].pi) 
                                         && buffers[i].pi != pi
-                                        && (!check_read || !is_readered(buffers[i].pi))
+                                        && (!check_read || !reader_pieces.test(buffers[i].pi))
                                         && buffers[i].accessed < minTime) {
                                         bi = buffers[i].index;
                                         minTime = buffers[i].accessed;
