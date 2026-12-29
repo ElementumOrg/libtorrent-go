@@ -89,7 +89,7 @@ See the `Makefile` for exact versions and checksums:
 
         make envs
 
-    This will download and build all needed development packages and could take hours (images are built 4 in parallel; use `make JOBS=1 envs` to build one at a time with full live output). But it can be necessary if you want to make your own customizations.
+    This will download and build all needed development packages and could take hours (images are built one at a time, each on all CPU cores; use `make JOBS=4 envs` to build 4 in parallel if you have a lot of memory). But it can be necessary if you want to make your own customizations.
 
     You can also prepare specific environments like so:
 
