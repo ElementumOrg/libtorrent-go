@@ -68,6 +68,17 @@ namespace libtorrent {
                         return bi != -1;
                 };
 
+                // A piece can get a new buffer after it lost the old one, so a buffer alone does not mean that the data is there
+                bool holds(int offset, int size) {
+                        if (!is_buffered()) return false;
+
+                        int const end = std::min(offset + size, length);
+                        for (int b = offset / default_block_size; b * default_block_size < end; b++) {
+                                if (!blocks.test(b)) return false;
+                        }
+                        return true;
+                }
+
                 void reset() {
                         bi = -1;
                         is_completed = false;
@@ -285,12 +296,15 @@ namespace libtorrent {
 
                         boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
 
-                        if (!pieces[piece].is_buffered()) {
+                        if (!pieces[piece].holds(offset, bufs_size(bufs))) {
                                 if (is_logging) {
                                         std::cerr << "INFO noreadbuffer: " << piece << std::endl;
                                 };
 
-                                // libtorrent ignores this error, while a short read fails the hash check and blames the peers, or stops the torrent
+                                scoped_lock.unlock();
+                                sync_piece(piece);
+
+                                // libtorrent ignores this error, while missing data fails the hash check and bans the peers that sent the piece
                                 ec.ec = boost::asio::error::operation_aborted;
                                 ec.operation = operation_t::file_read;
                                 return -1;
@@ -337,9 +351,15 @@ namespace libtorrent {
 
                         if (!is_initialized) return 0;
 
-                        bool const is_wanted = is_readered(piece);
-
                         boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+
+                        // Asking for the priority waits for the network thread, so do it only when the piece needs a buffer
+                        bool is_wanted = true;
+                        if (is_reading && !pieces[piece].is_buffered()) {
+                                scoped_lock.unlock();
+                                is_wanted = is_readered(piece);
+                                scoped_lock.lock();
+                        }
 
                         if (!get_write_buffer(&pieces[piece], is_wanted)) {
                                 if (is_logging) {
@@ -382,12 +402,7 @@ namespace libtorrent {
                         buffers[pieces[piece].bi].accessed = now();
 
                         bool const is_full = buffer_used >= buffer_limit;
-                        bool const is_complete = pieces[piece].blocks.all();
                         scoped_lock.unlock();
-
-                        if (is_complete) {
-                                sync_piece(piece);
-                        }
 
                         if (is_full) {
                                 trim(piece);
@@ -570,35 +585,32 @@ namespace libtorrent {
                         piece_picker::downloading_piece dp;
                         picker.piece_info(index, dp);
 
-                        // A write that is not reported yet would mark its block as finished after the piece is reset
-                        if (dp.writing > 0) {
-                                sync_piece(pi, is_disabled);
-                                return;
-                        }
-
                         // libtorrent counts a piece twice when it passed the hash check and gets priority 0 before it is written. The torrent
-                        // can become finished by that with wanted pieces missing, and would not ask for them. By now the count is right
+                        // can become finished by that with wanted pieces missing, and would not look for peers that have them
                         if (t.state() == torrent_status::finished && !t.is_finished()) {
-                                resume(t);
+                                t.resume_download();
                         }
 
                         {
                                 boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
                                 memory_piece& p = pieces[pi];
-                                if (!is_lost(picker, dp, p)) return;
-
-                                // What is left of the piece is of no use
-                                if (p.is_buffered() && !is_reserved(pi)) {
-                                        remove_piece(p.bi);
-                                } else {
-                                        p.size = 0;
-                                        p.blocks.reset();
+                                if (is_lost(picker, dp, p)) {
+                                        // What is left of the piece is of no use
+                                        if (p.is_buffered() && !is_reserved(pi)) {
+                                                remove_piece(p.bi);
+                                        } else {
+                                                p.size = 0;
+                                                p.blocks.reset();
+                                        }
+                                        picker.lock_piece(index);
+                                } else if (dp.writing == 0 || p.blocks.all()) {
+                                        return;
                                 }
                         }
 
                         // Like torrent::piece_failed: disk threads can still hash the cached blocks of the piece, so it has to leave the cache
-                        // before it is downloaded again
-                        picker.lock_piece(index);
+                        // before it is downloaded again. This also waits for the writes that are not reported yet: they would mark their
+                        // blocks as finished after the piece is reset
                         std::weak_ptr<libtorrent::torrent> wt = t.shared_from_this();
                         std::weak_ptr<storage_interface> ws = shared_from_this();
                         t.session().disk_thread().async_clear_piece(t.storage(), index, [wt, ws, is_disabled](piece_index_t i) {
@@ -652,19 +664,6 @@ namespace libtorrent {
                                 if (info[b].state == piece_picker::block_info::state_finished && !p.blocks.test(b)) return true;
                         }
                         return false;
-                }
-
-                // Only a change of a piece from unwanted to wanted makes libtorrent download again, so do that to one that is wanted already
-                static void resume(libtorrent::torrent& t) {
-                        piece_picker& picker = t.picker();
-                        std::vector<std::pair<piece_index_t, download_priority_t>> wanted;
-                        for (piece_index_t i(0); i < t.torrent_file().end_piece(); ++i) {
-                                download_priority_t const priority = picker.piece_priority(i);
-                                if (priority != dont_download && !picker.has_piece_passed(i)) wanted.push_back(std::make_pair(i, priority));
-                        }
-
-                        for (auto const& w : wanted) picker.set_piece_priority(w.first, dont_download);
-                        for (auto const& w : wanted) t.set_piece_priority(w.first, w.second);
                 }
 
                 libtorrent::torrent_handle handle() {
