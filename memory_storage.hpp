@@ -24,6 +24,7 @@
 #include <libtorrent/torrent_handle.hpp>
 #include <libtorrent/torrent.hpp>
 #include <libtorrent/aux_/session_interface.hpp>
+#include <libtorrent/peer_connection.hpp>
 #include <libtorrent/piece_picker.hpp>
 #include <libtorrent/units.hpp>
 #include <libtorrent/aux_/path.hpp>
@@ -92,12 +93,14 @@ namespace libtorrent {
                 }
         };
 
+#ifndef SWIG // Go needs no wrapper for it
         struct memory_buffer 
         {
         public:
                 int index;
                 int length;
-                std::vector<char> buffer;
+                // Allocated when the first piece needs it, and never cleared: the blocks of the piece tell what is valid
+                std::unique_ptr<char[]> buffer;
 
                 int pi;
                 bool is_used;
@@ -106,8 +109,6 @@ namespace libtorrent {
                 memory_buffer(int index, int length) : index(index), length(length) {
                         pi = -1;
                         is_used = false;
-
-                        buffer.resize(length);
                 };
 
                 bool is_assigned() {
@@ -118,7 +119,6 @@ namespace libtorrent {
                         is_used = false;
                         pi = -1;
                         accessed = now();
-                        std::fill(buffer.begin(), buffer.end(), '\0');
 
                         // if (is_logging) {
                         //         std::cerr << "INFO Freeing buffer " << index << std::endl;
@@ -126,12 +126,15 @@ namespace libtorrent {
                 };
         };
 
+#endif
+
         struct memory_storage : storage_interface
         {
         private:
                 // Guards everything below. The network thread takes it too, so never call a torrent_handle while holding it:
                 // most of its methods wait for the network thread.
                 boost::mutex m_mutex;
+                std::vector<memory_buffer> buffers;
         public:
                 Bitset reader_pieces;
                 Bitset reserved_pieces;
@@ -147,7 +150,6 @@ namespace libtorrent {
                 int buffer_limit;
                 int buffer_used;
                 int buffer_reserved;
-                std::vector<memory_buffer> buffers;
 
                 libtorrent::torrent_handle m_handle;
 
@@ -266,7 +268,7 @@ namespace libtorrent {
                                 return -1;
                         };
 
-                        int available = buffers[pieces[piece].bi].buffer.size() - offset;
+                        int available = pieces[piece].length - offset;
                         if (available <= 0) return 0;
                         if (available > size) available = size;
 
@@ -314,7 +316,7 @@ namespace libtorrent {
                         int n = 0; 
                         for (auto const& b : bufs)
                         {
-                                int const to_copy = std::min(buffers[pieces[piece].bi].buffer.size() - file_offset, std::size_t(b.size()));
+                                int const to_copy = std::min(std::size_t(pieces[piece].length) - file_offset, std::size_t(b.size()));
 				memcpy(b.data(), &buffers[pieces[piece].bi].buffer[file_offset], to_copy);
                                 file_offset += to_copy;
 				n += to_copy;
@@ -329,7 +331,7 @@ namespace libtorrent {
                                 std::cerr << "INFO readv out p: " << piece << ", pl: " << pieces[piece].length 
                                         << ", bufs: " << bufs.size() << "/" << bufs[0].size()
                                         << ", off: " << offset 
-                                        << ", bs: " << buffers[pieces[piece].bi].buffer.size() << ", res: " << size << "=" << n << std::endl;
+                                        << ", bs: " << buffers[pieces[piece].bi].length << ", res: " << size << "=" << n << std::endl;
                         };
 
                         if (pieces[piece].is_completed && offset+n >= pieces[piece].size) {
@@ -389,7 +391,7 @@ namespace libtorrent {
                                 std::cerr << "INFO writev out p: " << piece << ", pl: " << pieces[piece].length 
                                         << ", bufs: " << bufs.size() << " / " << bufs[0].size()
                                         << ", req: " << size << ", off: " << offset 
-                                        << ", bs: " << buffers[pieces[piece].bi].buffer.size() << ", res: " << size << "=" << n << std::endl;
+                                        << ", bs: " << buffers[pieces[piece].bi].length << ", res: " << size << "=" << n << std::endl;
                         }; 
 
                         // Blocks come one by one, and a piece that failed its hash check is written again
@@ -455,6 +457,13 @@ namespace libtorrent {
                         for (int i = 0; i < buffer_size; i++) {
                                 if (buffers[i].is_used) {
                                         continue;
+                                };
+
+                                if (!buffers[i].buffer) buffers[i].buffer.reset(new (std::nothrow) char[buffers[i].length]);
+                                if (!buffers[i].buffer) {
+                                        // Go on with the buffers that are there: trim frees one for the next piece
+                                        buffer_limit = buffer_used;
+                                        return false;
                                 };
 
                                 if (is_logging) {
@@ -561,6 +570,7 @@ namespace libtorrent {
                 }
 
                 // Makes libtorrent forget a piece that it has, or has blocks of, but the storage does not hold anymore.
+                // With -1 it only checks that the torrent goes on downloading.
                 // With is_disabled the piece is not downloaded again until its priority is set: there is no memory for it.
                 // The piece picker belongs to the network thread, while this is called by disk threads and by the reader.
                 void sync_piece(int pi, bool is_disabled = false) {
@@ -580,16 +590,19 @@ namespace libtorrent {
                 void on_sync_piece(libtorrent::torrent& t, int pi, bool is_disabled) {
                         if (t.is_aborted() || !t.has_picker() || !t.has_storage()) return;
 
+                        // libtorrent counts a piece twice when it passed the hash check and gets priority 0 before it is written, as after
+                        // a seek. The torrent can become finished by that with wanted pieces missing: it would not look for peers that have
+                        // them, and has told the connected ones that it is not interested
+                        if (t.state() == torrent_status::finished && !t.is_finished()) {
+                                t.resume_download();
+                                for (auto* p : t) static_cast<peer_connection*>(p)->update_interest();
+                        }
+                        if (pi < 0) return;
+
                         piece_index_t const index(pi);
                         piece_picker& picker = t.picker();
                         piece_picker::downloading_piece dp;
                         picker.piece_info(index, dp);
-
-                        // libtorrent counts a piece twice when it passed the hash check and gets priority 0 before it is written. The torrent
-                        // can become finished by that with wanted pieces missing, and would not look for peers that have them
-                        if (t.state() == torrent_status::finished && !t.is_finished()) {
-                                t.resume_download();
-                        }
 
                         {
                                 boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
@@ -688,6 +701,10 @@ namespace libtorrent {
                         for (int i = 0; i < pieces.size(); i++) {
                                 reader_pieces.set(pieces[i]);
                         };
+                        scoped_lock.unlock();
+
+                        // Called every second during playback
+                        sync_piece(-1);
                 };
 
                 void update_reserved_pieces(std::vector<int> pieces) {
