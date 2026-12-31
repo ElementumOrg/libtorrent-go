@@ -265,8 +265,9 @@ local-env:
 	@echo ">>> Wrote $(LOCALDEST)/.env with component versions (source it with: source $(LOCALDEST)/.env)"
 	echo ">>> Run 'make re' to compile libtorrent-go locally"
 
+# ENV_OPTS: more options for docker build, CI gives its build cache with it
 env:
-	$(DOCKER) build \
+	$(DOCKER) build $(ENV_OPTS) \
 		--build-arg BOOST_VERSION=$(BOOST_VERSION) \
 		--build-arg BOOST_VERSION_FILE=$(BOOST_VERSION_FILE) \
 		--build-arg BOOST_SHA256=$(BOOST_SHA256) \

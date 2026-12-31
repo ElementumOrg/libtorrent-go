@@ -95,6 +95,8 @@ See the `Makefile` for exact versions and checksums:
 
         make env PLATFORM=android-arm
 
+    After a version change in the `Makefile`, run the same command again. Docker rebuilds only the changed component, and libtorrent if Boost or OpenSSL changed. This needs the Docker build cache of the previous build.
+
 + (Optionally) Build locally without Docker (for local development, for example)
 
     Is helpful if you need to have all the required stack locally on your OS.

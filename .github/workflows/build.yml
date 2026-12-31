@@ -26,8 +26,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Login to Docker Hub
+        # Pull requests from forks have no secrets: they still build, but cannot update the cache
+        continue-on-error: true
+        run: docker login -u="${{ secrets.DOCKER_USERNAME }}" -p="${{ secrets.DOCKER_PASSWORD }}"
+
       - name: Build ${{ matrix.platform }} docker image
-        run: make env PLATFORM=${{ matrix.platform }}
+        # Every runner starts empty, so all build stages are kept in a tag of their own
+        env:
+          CACHE: type=registry,ref=elementumorg/libtorrent-go:${{ matrix.platform }}-cache
+        run: make env PLATFORM=${{ matrix.platform }} ENV_OPTS="--cache-from $CACHE --cache-to $CACHE,mode=max,ignore-error=true"
 
       - name: Build libtorrent-go ${{ matrix.platform }}
         run: |
@@ -59,7 +67,6 @@ jobs:
       - name: Push ${{ matrix.platform }} docker image
         # if: success() && github.event_name == 'create' && startsWith(github.ref, 'refs/tags/')
         run: |
-          docker login -u="${{ secrets.DOCKER_USERNAME }}" -p="${{ secrets.DOCKER_PASSWORD }}"
           make push PLATFORM=${{ matrix.platform }}
 
   release:
