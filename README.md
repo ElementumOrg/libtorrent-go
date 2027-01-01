@@ -61,7 +61,7 @@ Each platform image is built on top of the matching [cross-compiler](https://git
 See the `Makefile` for exact versions and checksums:
 
 + BOOST_VERSION = 1.72.0
-+ OPENSSL_VERSION = 1.1.1w
++ OPENSSL_VERSION = 3.5.10
 + SWIG_VERSION = 4.6.0
 + GOLANG_VERSION = 1.27.5
 + LIBTORRENT_VERSION = v1.2.20 (2e537ee7afcfa92d02862d81c53db2a363bfdd1e)

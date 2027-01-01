@@ -43,7 +43,7 @@ FROM base
 ARG OPENSSL_VERSION
 ARG OPENSSL_SHA256
 COPY scripts/build-openssl.sh /build/
-ENV OPENSSL_OPTS="linux-generic32 -fPIC"
+ENV OPENSSL_OPTS="linux-generic32 -fPIC -latomic"
 RUN ./build-openssl.sh
 
 COPY --from=boost ${CROSS_ROOT}/include/boost ${CROSS_ROOT}/include/boost
