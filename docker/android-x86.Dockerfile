@@ -37,6 +37,16 @@ ENV GOLANG_OS="android"
 ENV GOLANG_ARCH="386"
 RUN ./build-golang.sh
 
+FROM base AS ffmpeg
+ARG FFMPEG_VERSION
+ARG FFMPEG_SHA256
+ARG OPENH264_VERSION
+ARG OPENH264_SHA256
+ARG DAV1D_VERSION
+ARG DAV1D_SHA256
+COPY scripts/build-ffmpeg.sh /build/
+RUN ./build-ffmpeg.sh
+
 FROM base
 
 # Install OpenSSL
@@ -64,4 +74,5 @@ RUN ./build-libtorrent.sh
 COPY --from=swig ${CROSS_ROOT}/bin/swig ${CROSS_ROOT}/bin/ccache-swig ${CROSS_ROOT}/bin/
 COPY --from=swig ${CROSS_ROOT}/share/swig ${CROSS_ROOT}/share/swig
 COPY --from=golang ${CROSS_ROOT}/go ${CROSS_ROOT}/go
+COPY --from=ffmpeg /ffmpeg/ /
 ENV PATH="${PATH}:/usr/local/go/bin"
