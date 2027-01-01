@@ -186,7 +186,8 @@ namespace libtorrent {
                         if (buffer_size > piece_count) {
                                 buffer_size = piece_count;
                         };
-                        buffer_limit = buffer_size;
+                        // One buffer stays free for the next piece, unless all pieces fit: nothing must be thrown out then
+                        buffer_limit = buffer_size < piece_count ? buffer_size : piece_count + 1;
                         std::cerr << "INFO Using " << buffer_size << " buffers" << std::endl;
 
                         for (int i = 0; i < buffer_size; i++) {
@@ -221,7 +222,8 @@ namespace libtorrent {
                         if (buffer_size > piece_count) {
                                 buffer_size = piece_count;
                         };
-                        buffer_limit = buffer_size;
+                        // One buffer stays free for the next piece, unless all pieces fit: nothing must be thrown out then
+                        buffer_limit = buffer_size < piece_count ? buffer_size : piece_count + 1;
                         if (prev_buffer_size == buffer_size) {
                                 std::cerr << "INFO Not increasing buffer due to same size (" << buffer_size << ")" << std::endl;
                                 return;
