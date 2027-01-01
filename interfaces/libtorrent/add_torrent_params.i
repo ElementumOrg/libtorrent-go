@@ -17,7 +17,7 @@
 
 	// 1.1 compatible resume data loading: what the caller already set (save path, storage, torrent info) is kept,
 	// invalid resume data is ignored like 1.1 did.
-	void set_resume_data(std::vector<char> const& data) {
+	void set_resume_data(std::string const& data) {
 		libtorrent::error_code ec;
 		libtorrent::add_torrent_params rd = libtorrent::read_resume_data(
 			libtorrent::span<char const>(data.data(), static_cast<std::ptrdiff_t>(data.size())), ec);
