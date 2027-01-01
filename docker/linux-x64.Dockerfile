@@ -43,7 +43,7 @@ ARG OPENH264_VERSION
 ARG OPENH264_SHA256
 ARG DAV1D_VERSION
 ARG DAV1D_SHA256
-COPY scripts/build-ffmpeg.sh /build/
+COPY scripts/build-ffmpeg.sh scripts/libva.c /build/
 RUN ./build-ffmpeg.sh
 
 FROM base

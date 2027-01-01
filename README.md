@@ -66,7 +66,8 @@ See the `Makefile` for exact versions and checksums:
 + GOLANG_VERSION = 1.27.5
 + LIBTORRENT_VERSION = v1.2.20 (2e537ee7afcfa92d02862d81c53db2a363bfdd1e)
 + FFMPEG_VERSION = 8.1.4-1 ([the one of Jellyfin](https://github.com/jellyfin/jellyfin-ffmpeg)), OPENH264_VERSION = 2.7.0, DAV1D_VERSION = 1.6.0: static, only what
-  Elementum needs to convert films for its Web UI. libtorrent does not use them
+  Elementum needs to convert films for its Web UI. libtorrent does not use them. The graphics card is used on Windows and linux-x64, there with the `libva` of the
+  system, if it has one
 
 
 # Download and Build

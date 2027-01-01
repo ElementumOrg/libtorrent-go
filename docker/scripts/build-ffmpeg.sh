@@ -133,10 +133,37 @@ encoders="aac ac3 libopenh264"
 parsers="aac aac_latm ac3 av1 dca flac h264 hevc mlp mpeg4video mpegaudio mpegvideo opus vc1 vorbis vp8 vp9"
 bsfs="extract_extradata h264_mp4toannexb hevc_mp4toannexb vp9_superframe_split"
 filters="bwdif format scale setparams tonemapx"
-muxers="mpegts"
+muxers="mp4 mpegts"
+hwaccels=""
+
+# The graphics card, on the systems where this was tried: it decodes and shrinks what is expensive to decode, and encodes
+case ${os}-${family} in
+  linux-x86_64)
+    hwaccels="hevc_vaapi vp9_vaapi"
+    encoders="${encoders} h264_vaapi"
+    filters="${filters} hwdownload hwupload scale_vaapi"
+    ffmpeg_opts+=(--enable-vaapi)
+    # Only the headers, see libva.c
+    run apt-get download libva-dev
+    dpkg -x libva-dev_*.deb ../libva
+    "${cc}" ${cflags} -I../libva/usr/include -c ../libva.c -o ../libva/libva.o
+    "$(tool ar)" rcs "${dest}${CROSS_ROOT}/lib/libva.a" ../libva/libva.o
+    for name in libva libva-drm; do
+      printf 'Name: %s\nDescription: loads the one of the system\nVersion: 1.10.0\nLibs: -L%s/lib -lva -ldl\n' "${name}" "${CROSS_ROOT}" \
+        > "${dest}${CROSS_ROOT}/lib/pkgconfig/${name}.pc"
+    done
+    cflags="${cflags} -I${PWD}/../libva/usr/include"
+    ;;
+  windows-*)
+    hwaccels="hevc_d3d11va hevc_d3d11va2 vp9_d3d11va vp9_d3d11va2" # those without 2 are not used, but the Makefile compiles both only with them
+    encoders="${encoders} h264_mf"
+    filters="${filters} hwdownload scale_d3d11"
+    ffmpeg_opts+=(--enable-d3d11va --enable-mediafoundation)
+    ;;
+esac
 
 components=()
-for kind in demuxer decoder encoder parser bsf filter muxer; do
+for kind in demuxer decoder encoder parser bsf filter muxer hwaccel; do
   list=${kind}s
   for name in ${!list}; do components+=("--enable-${kind}=${name}"); done
 done
@@ -150,7 +177,7 @@ run ./configure --prefix="${CROSS_ROOT}" --enable-cross-compile --target-os=${ta
   --enable-libopenh264 --enable-libdav1d "${ffmpeg_opts[@]}" "${components[@]}"
 
 # FFmpeg's configure leaves out what it cannot build with no more than a warning
-for kind in demuxer decoder encoder parser bsf filter muxer; do
+for kind in demuxer decoder encoder parser bsf filter muxer hwaccel; do
   list=${kind}s
   for name in ${!list}; do
     if ! grep -qix "#define CONFIG_${name}_${kind} 1" config_components.h; then
@@ -164,4 +191,4 @@ run make -j "${jobs}"
 run make install DESTDIR=${dest}
 sed -i "s|${dest}${CROSS_ROOT}|${CROSS_ROOT}|g" "${dest}${CROSS_ROOT}"/lib/pkgconfig/*.pc
 cd ..
-rm -rf openh264 dav1d ffmpeg source cross.txt "${dest}${CROSS_ROOT}/share"
+rm -rf openh264 dav1d libva ffmpeg source cross.txt "${dest}${CROSS_ROOT}/share"
